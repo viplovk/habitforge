@@ -13,7 +13,7 @@ import { CATEGORIES, HABIT_COLORS, HABIT_ICONS, type HabitSuggestion } from "@/l
  * Body (coach mode):  { mode: "coach", stats: CoachStats }
  *
  * Provider priority: Gemini (GEMINI_API_KEY, model from GEMINI_MODEL,
- * default "gemini-3.8-flash") → OpenAI (OPENAI_API_KEY, model from
+ * default "gemini-3.5-flash-lite", with automatic fallback to other free Flash models on 429/503/timeout) → OpenAI (OPENAI_API_KEY, model from
  * OPENAI_MODEL, default "gpt-4o-mini") → built-in suggestion engine.
  * Keys are read server-side only and never reach the browser. On any
  * provider failure — or when no key is configured — the built-in engine
@@ -25,7 +25,10 @@ import { CATEGORIES, HABIT_COLORS, HABIT_ICONS, type HabitSuggestion } from "@/l
  */
 
 const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
-const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+// Free-tier Flash models tried in order when the primary is overloaded
+// (503 "high demand" is common on the newest Flash model).
+const GEMINI_FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.1-flash-lite"];
 
 /* ---------- best-effort rate limiting ----------
  * In-memory sliding window, ~10 requests/minute per IP. On serverless
@@ -98,14 +101,12 @@ async function callOpenAI(system: string, user: string): Promise<unknown> {
   return JSON.parse(content);
 }
 
-async function callGemini(system: string, user: string): Promise<unknown> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("GEMINI_API_KEY not configured");
-
-  const configured = process.env.GEMINI_MODEL?.trim();
-  const model =
-    configured && /^[a-z0-9.\-]+$/i.test(configured) ? configured : DEFAULT_GEMINI_MODEL;
-
+async function callGeminiModel(
+  apiKey: string,
+  model: string,
+  system: string,
+  user: string
+): Promise<unknown> {
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
     {
@@ -119,7 +120,7 @@ async function callGemini(system: string, user: string): Promise<unknown> {
         contents: [{ role: "user", parts: [{ text: user }] }],
         generationConfig: { temperature: 0.7, responseMimeType: "application/json" },
       }),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(20_000),
     }
   );
 
@@ -133,8 +134,29 @@ async function callGemini(system: string, user: string): Promise<unknown> {
   const content = (data.candidates?.[0]?.content?.parts ?? [])
     .map((part) => part.text ?? "")
     .join("");
-  if (!content.trim()) throw new Error("Empty model response");
+  if (!content.trim()) throw new Error(`Empty model response (model ${model})`);
   return JSON.parse(content);
+}
+
+async function callGemini(system: string, user: string): Promise<unknown> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("GEMINI_API_KEY not configured");
+
+  const configured = process.env.GEMINI_MODEL?.trim();
+  const primary =
+    configured && /^[a-z0-9.\-]+$/i.test(configured) ? configured : DEFAULT_GEMINI_MODEL;
+  const models = [...new Set([primary, ...GEMINI_FALLBACK_MODELS])];
+
+  let lastError: unknown;
+  for (const model of models) {
+    try {
+      return await callGeminiModel(apiKey, model, system, user);
+    } catch (err) {
+      lastError = err;
+      console.error(`[habitforge] Gemini model ${model} failed, trying next:`, err);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("All Gemini models failed");
 }
 
 /** True when a real-AI provider is configured (Gemini first, then OpenAI). */
