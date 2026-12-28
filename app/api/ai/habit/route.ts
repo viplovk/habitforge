@@ -12,14 +12,60 @@ import { CATEGORIES, HABIT_COLORS, HABIT_ICONS, type HabitSuggestion } from "@/l
  * Body (habit mode):  { mode: "habit", goal: string, minutes?: number, experience?: string }
  * Body (coach mode):  { mode: "coach", stats: CoachStats }
  *
- * If OPENAI_API_KEY is set, a real model generates the plan (model from
- * OPENAI_MODEL, default "gpt-4o-mini"). The key is read server-side only
- * and never reaches the browser. On any failure — or when no key is
- * configured — the built-in suggestion engine answers instead, so the
- * public demo works for everyone out of the box.
+ * Provider priority: Gemini (GEMINI_API_KEY, model from GEMINI_MODEL,
+ * default "gemini-2.5-flash") → OpenAI (OPENAI_API_KEY, model from
+ * OPENAI_MODEL, default "gpt-4o-mini") → built-in suggestion engine.
+ * Keys are read server-side only and never reach the browser. On any
+ * provider failure — or when no key is configured — the built-in engine
+ * answers instead, so the public demo works for everyone out of the box.
+ *
+ * Rate limited to ~10 requests/minute per IP (best-effort, in-memory —
+ * see below) regardless of provider, since real-AI calls spend the
+ * site owner's API quota.
  */
 
-const DEFAULT_MODEL = "gpt-4o-mini";
+const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+
+/* ---------- best-effort rate limiting ----------
+ * In-memory sliding window, ~10 requests/minute per IP. On serverless
+ * this is per-instance and resets on cold starts, so it blunts casual
+ * abuse rather than guaranteeing a hard cap — good enough for v1.
+ * For a strict limit, move this to a shared store (e.g. Upstash Redis).
+ */
+const RATE_LIMIT_MAX = 10;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const rateLimitHits = new Map<string, number[]>();
+
+function clientIp(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) return forwarded.split(",")[0].trim() || "unknown";
+  return request.headers.get("x-real-ip")?.trim() || "unknown";
+}
+
+/** Returns seconds to wait if the caller is over the limit, else null. */
+function rateLimitRetryAfter(request: Request): number | null {
+  const now = Date.now();
+  const ip = clientIp(request);
+  const recent = (rateLimitHits.get(ip) ?? []).filter(
+    (t) => now - t < RATE_LIMIT_WINDOW_MS
+  );
+  if (recent.length >= RATE_LIMIT_MAX) {
+    rateLimitHits.set(ip, recent);
+    return Math.max(1, Math.ceil((recent[0] + RATE_LIMIT_WINDOW_MS - now) / 1000));
+  }
+  recent.push(now);
+  rateLimitHits.set(ip, recent);
+  // Occasionally prune expired entries so the map can't grow unbounded.
+  if (rateLimitHits.size > 1000) {
+    for (const [key, hits] of rateLimitHits) {
+      if (hits.every((t) => now - t >= RATE_LIMIT_WINDOW_MS)) {
+        rateLimitHits.delete(key);
+      }
+    }
+  }
+  return null;
+}
 
 async function callOpenAI(system: string, user: string): Promise<unknown> {
   const apiKey = process.env.OPENAI_API_KEY;
@@ -32,7 +78,7 @@ async function callOpenAI(system: string, user: string): Promise<unknown> {
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
-      model: process.env.OPENAI_MODEL || DEFAULT_MODEL,
+      model: process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
       temperature: 0.7,
       response_format: { type: "json_object" },
       messages: [
@@ -52,8 +98,86 @@ async function callOpenAI(system: string, user: string): Promise<unknown> {
   return JSON.parse(content);
 }
 
+async function callGemini(system: string, user: string): Promise<unknown> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("GEMINI_API_KEY not configured");
+
+  const configured = process.env.GEMINI_MODEL?.trim();
+  const model =
+    configured && /^[a-z0-9.\-]+$/i.test(configured) ? configured : DEFAULT_GEMINI_MODEL;
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: "user", parts: [{ text: user }] }],
+        generationConfig: { temperature: 0.7, responseMimeType: "application/json" },
+      }),
+      signal: AbortSignal.timeout(30_000),
+    }
+  );
+
+  if (!res.ok) throw new Error(`Gemini API error: ${res.status}`);
+  const data = (await res.json()) as {
+    candidates?: { content?: { parts?: { text?: string }[] } }[];
+  };
+  const content = (data.candidates?.[0]?.content?.parts ?? [])
+    .map((part) => part.text ?? "")
+    .join("");
+  if (!content.trim()) throw new Error("Empty model response");
+  return JSON.parse(content);
+}
+
+/** True when a real-AI provider is configured (Gemini first, then OpenAI). */
+function hasAiProvider(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY);
+}
+
+/** Dispatch to the configured provider: Gemini → OpenAI. Throws if none. */
+async function callModel(system: string, user: string): Promise<unknown> {
+  if (process.env.GEMINI_API_KEY) return callGemini(system, user);
+  if (process.env.OPENAI_API_KEY) return callOpenAI(system, user);
+  throw new Error("No AI provider configured");
+}
+
 function asString(v: unknown, fallback: string, max = 300): string {
   return typeof v === "string" && v.trim() ? v.trim().slice(0, max) : fallback;
+}
+
+function asClampedNumber(v: unknown, min: number, max: number, fallback = 0): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(max, Math.max(min, Math.round(v)))
+    : fallback;
+}
+
+/** Whitelist + clamp coach stats so the payload stays small and sane. */
+function sanitizeCoachStats(raw: unknown): CoachStats {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const name = (v: unknown) => {
+    const s = asString(v, "", 80);
+    return s || undefined;
+  };
+  return {
+    consistency: asClampedNumber(r.consistency, 0, 100),
+    totalCompletions: asClampedNumber(r.totalCompletions, 0, 1_000_000),
+    daysTracked:
+      r.daysTracked === undefined ? undefined : asClampedNumber(r.daysTracked, 0, 30),
+    bestHabitName: name(r.bestHabitName),
+    bestHabitRate:
+      r.bestHabitRate === undefined ? undefined : asClampedNumber(r.bestHabitRate, 0, 100),
+    atRiskHabitName: name(r.atRiskHabitName),
+    atRiskStreak:
+      r.atRiskStreak === undefined ? undefined : asClampedNumber(r.atRiskStreak, 0, 3650),
+    todayDone: asClampedNumber(r.todayDone, 0, 1000),
+    todayTotal: asClampedNumber(r.todayTotal, 0, 1000),
+    level: asClampedNumber(r.level, 1, 1000, 1),
+  };
 }
 
 function sanitizeSuggestion(raw: unknown): HabitSuggestion | null {
@@ -129,9 +253,22 @@ Keep habits realistic for the time available. Never suggest anything unsafe or m
 
 const COACH_SYSTEM_PROMPT = `You are HabitForge's encouraging habit coach. Given a user's habit statistics as JSON, reply with ONLY:
 {"headline": "one short encouraging headline", "insights": ["2-4 specific, actionable insights referencing their numbers"]}
-Be warm, concrete, and brief. Never shame missed days.`;
+Be warm, concrete, and brief. Never shame missed days. Be honest about sample size: "consistency" is measured over the last 30 days, but "daysTracked" says how many of those days have history — if daysTracked is under 7 (or totalCompletions is small), describe it as a strong/early start based on the days so far, never as a 30-day record or "elite" achievement.`;
 
 export async function POST(request: Request) {
+  const retryAfter = rateLimitRetryAfter(request);
+  if (retryAfter !== null) {
+    return NextResponse.json(
+      { error: "Too many requests — please wait a minute and try again." },
+      { status: 429, headers: { "Retry-After": String(retryAfter) } }
+    );
+  }
+
+  const contentLength = Number(request.headers.get("content-length") ?? 0);
+  if (contentLength > 16_384) {
+    return NextResponse.json({ error: "Request too large." }, { status: 413 });
+  }
+
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
@@ -142,10 +279,10 @@ export async function POST(request: Request) {
   const mode = body.mode === "coach" ? "coach" : "habit";
 
   if (mode === "coach") {
-    const stats = (body.stats ?? {}) as CoachStats;
-    if (process.env.OPENAI_API_KEY) {
+    const stats = sanitizeCoachStats(body.stats);
+    if (hasAiProvider()) {
       try {
-        const raw = (await callOpenAI(
+        const raw = (await callModel(
           COACH_SYSTEM_PROMPT,
           `My habit stats: ${JSON.stringify(stats)}`
         )) as Record<string, unknown>;
@@ -170,10 +307,13 @@ export async function POST(request: Request) {
   if (!goal) {
     return NextResponse.json({ error: "Please describe your goal." }, { status: 400 });
   }
-  const minutes = typeof body.minutes === "number" ? body.minutes : undefined;
+  const minutes =
+    typeof body.minutes === "number" && Number.isFinite(body.minutes)
+      ? Math.min(1440, Math.max(1, Math.round(body.minutes)))
+      : undefined;
   const experience = asString(body.experience, "", 40) || undefined;
 
-  if (process.env.OPENAI_API_KEY) {
+  if (hasAiProvider()) {
     try {
       const userPrompt = [
         `Goal: ${goal}`,
@@ -182,7 +322,7 @@ export async function POST(request: Request) {
       ]
         .filter(Boolean)
         .join("\n");
-      const raw = (await callOpenAI(HABIT_SYSTEM_PROMPT, userPrompt)) as Record<string, unknown>;
+      const raw = (await callModel(HABIT_SYSTEM_PROMPT, userPrompt)) as Record<string, unknown>;
       const suggestions = (Array.isArray(raw.suggestions) ? raw.suggestions : [])
         .map(sanitizeSuggestion)
         .filter((s): s is HabitSuggestion => s !== null)

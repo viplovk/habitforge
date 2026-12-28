@@ -89,7 +89,9 @@ input, select, textarea { font-family: inherit; }
   z-index: 1;
   max-width: 1080px;
   margin: 0 auto;
-  padding: 20px 16px 120px;
+  /* Clear the fixed bottom nav (~78px) and the floating "+" button
+     (bottom: 96px + 58px tall) so the last cards never hide beneath them. */
+  padding: 20px 16px calc(176px + env(safe-area-inset-bottom));
 }
 
 /* ---------- Header ---------- */
@@ -157,7 +159,7 @@ input, select, textarea { font-family: inherit; }
 .grid-2 { grid-template-columns: 1fr; }
 @media (min-width: 820px) {
   .grid-2 { grid-template-columns: 1fr 1fr; }
-  .app { padding: 28px 24px 130px; }
+  .app { padding: 28px 24px calc(184px + env(safe-area-inset-bottom)); }
 }
 
 .section-title {
@@ -549,7 +551,7 @@ input, select, textarea { font-family: inherit; }
 .week-bar {
   width: 100%; border-radius: 10px; background: var(--grad);
   transition: height 0.7s cubic-bezier(0.22, 1, 0.36, 1);
-  min-height: 4px;
+  /* No min-height: empty days must show only the neutral track, no fill. */
 }
 .week-col .day-label { font-size: 12px; font-weight: 650; color: var(--muted); }
 .week-col.today .day-label { color: var(--text); }

@@ -281,6 +281,8 @@ export function localHabitSuggestions(req: HabitRequest): HabitSuggestion[] {
 export interface CoachStats {
   consistency: number;
   totalCompletions: number;
+  /** Days of history behind the 30-day consistency score (1–30). */
+  daysTracked?: number;
   bestHabitName?: string;
   bestHabitRate?: number;
   atRiskHabitName?: string;
@@ -292,6 +294,15 @@ export interface CoachStats {
 
 export function localCoachInsights(stats: CoachStats): CoachResponse {
   const insights: string[] = [];
+  // With only a few days of history, percentages swing wildly — keep the
+  // copy honest about the sample size instead of claiming a 30-day record.
+  const daysTracked = stats.daysTracked;
+  const smallSample =
+    daysTracked !== undefined ? daysTracked < 7 : stats.totalCompletions < 10;
+  const sampleNote =
+    daysTracked !== undefined
+      ? `across ${daysTracked} day${daysTracked === 1 ? "" : "s"} tracked so far`
+      : `from your first ${stats.totalCompletions} completion${stats.totalCompletions === 1 ? "" : "s"}`;
 
   if (stats.todayTotal > 0 && stats.todayDone === stats.todayTotal) {
     insights.push("Perfect day in the bank. Protect tomorrow by planning its first habit tonight.");
@@ -305,7 +316,9 @@ export function localCoachInsights(stats: CoachStats): CoachResponse {
 
   if (stats.bestHabitName && (stats.bestHabitRate ?? 0) >= 70) {
     insights.push(
-      `"${stats.bestHabitName}" is your anchor at ${stats.bestHabitRate}% consistency. Stack newer habits right after it.`
+      smallSample
+        ? `"${stats.bestHabitName}" is off to a clean start. Once it has a few more reps, stack newer habits right after it.`
+        : `"${stats.bestHabitName}" is your anchor at ${stats.bestHabitRate}% consistency. Stack newer habits right after it.`
     );
   }
   if (stats.atRiskHabitName && (stats.atRiskStreak ?? 0) >= 3) {
@@ -314,11 +327,23 @@ export function localCoachInsights(stats: CoachStats): CoachResponse {
     );
   }
   if (stats.consistency >= 80) {
-    insights.push(`Consistency is ${stats.consistency}% over 30 days — elite territory. Consider raising one habit's difficulty.`);
+    insights.push(
+      smallSample
+        ? `Strong start — ${stats.consistency}% consistency ${sampleNote}. Keep the reps coming and the 30-day picture will build itself.`
+        : `Consistency is ${stats.consistency}% over 30 days — elite territory. Consider raising one habit's difficulty.`
+    );
   } else if (stats.consistency >= 50) {
-    insights.push(`Consistency is ${stats.consistency}%. One fewer habit done daily beats five done occasionally — consider archiving your weakest.`);
+    insights.push(
+      smallSample
+        ? `You're at ${stats.consistency}% ${sampleNote} — early days, and showing up is the win. One fewer habit done daily beats five done occasionally.`
+        : `Consistency is ${stats.consistency}%. One fewer habit done daily beats five done occasionally — consider archiving your weakest.`
+    );
   } else if (stats.totalCompletions > 0) {
-    insights.push(`Consistency is ${stats.consistency}%. Shrink each habit to a 2-minute version until showing up feels automatic.`);
+    insights.push(
+      smallSample
+        ? `Early days yet (${sampleNote}) — every rep counts. Shrink each habit to a 2-minute version until showing up feels automatic.`
+        : `Consistency is ${stats.consistency}%. Shrink each habit to a 2-minute version until showing up feels automatic.`
+    );
   }
   if (insights.length === 0) {
     insights.push("Add your first habit or pick a starter pack, then tick it off today. Momentum starts with one rep.");
@@ -327,11 +352,13 @@ export function localCoachInsights(stats: CoachStats): CoachResponse {
   return {
     source: "local",
     headline:
-      stats.consistency >= 80
+      stats.consistency >= 80 && !smallSample
         ? "You're in a strong rhythm."
         : stats.totalCompletions === 0
           ? "Let's forge your first streak."
-          : "Small reps, every day.",
+          : stats.consistency >= 80
+            ? "Strong start — keep it going."
+            : "Small reps, every day.",
     insights: insights.slice(0, 4),
   };
 }

@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import HabitForm, { blankDraft, draftToHabit, type HabitDraft } from "@/components/HabitForm";
 import { EmptyState, HabitRow, ProgressRing } from "@/components/ui";
-import { greeting, isScheduledOn, prettyDate, toKey, todayKey } from "@/lib/dates";
+import { greeting, isScheduledOn, parseKey, prettyDate, toKey, todayKey } from "@/lib/dates";
 import { STARTER_PACKS, type StarterPack } from "@/lib/templates";
 import {
   demoState,
@@ -55,7 +55,7 @@ export default function Home() {
   const [view, setView] = useState<View>("today");
   const [toast, setToast] = useState<string | null>(null);
   const [confetti, setConfetti] = useState(false);
-  const [form, setForm] = useState<{ title: string; submitLabel: string; draft: HabitDraft; habitId?: string } | null>(null);
+  const [form, setForm] = useState<{ title: string; submitLabel: string; draft: HabitDraft; habitId?: string; suggestionKey?: string } | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; text: string; actionLabel: string; run: () => void } | null>(null);
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("All");
@@ -69,6 +69,7 @@ export default function Home() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiResult, setAiResult] = useState<AiHabitResponse | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [addedSuggestions, setAddedSuggestions] = useState<Set<string>>(new Set());
 
   // AI coach
   const [coach, setCoach] = useState<CoachResponse | null>(null);
@@ -157,9 +158,22 @@ export default function Home() {
     const atRisk = ranked.find(
       (r) => r.streak >= 3 && isScheduledOn(r.h, new Date()) && !isDone(state.checkins, r.h.id, today)
     );
+    // Days of history behind the consistency score (capped at the 30-day
+    // window), so coach copy can stay honest for brand-new users.
+    const earliestStart = activeHabits.reduce<string | null>(
+      (min, h) => (min === null || h.startDate < min ? h.startDate : min),
+      null
+    );
+    const daysTracked = earliestStart
+      ? Math.min(
+          30,
+          Math.max(1, Math.floor((parseKey(today).getTime() - parseKey(earliestStart).getTime()) / 86_400_000) + 1)
+        )
+      : 0;
     return {
       consistency,
       totalCompletions: completions,
+      daysTracked,
       bestHabitName: ranked[0]?.h.name,
       bestHabitRate: ranked[0]?.rate,
       atRiskHabitName: atRisk?.h.name,
@@ -197,6 +211,11 @@ export default function Home() {
   };
 
   const saveForm = (draft: HabitDraft) => {
+    if (form?.suggestionKey && addedSuggestions.has(form.suggestionKey)) {
+      showToast(`✓ "${draft.name}" is already in your habits.`);
+      setForm(null);
+      return;
+    }
     if (form?.habitId) {
       setState((s) => ({
         ...s,
@@ -205,6 +224,10 @@ export default function Home() {
       showToast("✏️ Habit updated.");
     } else {
       setState((s) => ({ ...s, habits: [...s.habits, draftToHabit(draft)], onboarded: true }));
+      if (form?.suggestionKey) {
+        const key = form.suggestionKey;
+        setAddedSuggestions((prev) => new Set(prev).add(key));
+      }
       showToast(`🌱 "${draft.name}" added. Day one starts now.`);
     }
     setForm(null);
@@ -260,16 +283,24 @@ export default function Home() {
     setAiLoading(true);
     setAiError(null);
     setAiResult(null);
+    setAddedSuggestions(new Set());
     try {
       const res = await fetch("/api/ai/habit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode: "habit", goal: goal.trim(), minutes, experience }),
       });
-      if (!res.ok) throw new Error("Request failed");
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(data?.error || "Something went wrong generating your plan. Please try again.");
+      }
       setAiResult((await res.json()) as AiHabitResponse);
-    } catch {
-      setAiError("Something went wrong generating your plan. Please try again.");
+    } catch (err) {
+      setAiError(
+        err instanceof Error && err.message
+          ? err.message
+          : "Something went wrong generating your plan. Please try again."
+      );
     } finally {
       setAiLoading(false);
     }
@@ -290,7 +321,16 @@ export default function Home() {
     startDate: today,
   });
 
-  const acceptSuggestion = (s: HabitSuggestion) => {
+  const suggestionKey = (s: HabitSuggestion, index: number) =>
+    `${index}:${s.name.trim().toLowerCase()}`;
+
+  const acceptSuggestion = (s: HabitSuggestion, index: number) => {
+    const key = suggestionKey(s, index);
+    if (addedSuggestions.has(key)) {
+      showToast(`✓ "${s.name}" is already in your habits.`);
+      return;
+    }
+    setAddedSuggestions((prev) => new Set(prev).add(key));
     setState((prev) => ({
       ...prev,
       habits: [...prev.habits, draftToHabit(suggestionToDraft(s))],
@@ -307,6 +347,11 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode: "coach", stats: coachStats }),
       });
+      if (res.status === 429) {
+        setCoach(localCoach);
+        showToast("Coach is taking a breather — showing local insights. Try again in a minute.");
+        return;
+      }
       if (!res.ok) throw new Error("Request failed");
       setCoach((await res.json()) as CoachResponse);
     } catch {
@@ -693,8 +738,8 @@ export default function Home() {
             </span>
           </h3>
           <div className="grid">
-            {aiResult.suggestions.map((s) => (
-              <article key={s.name} className="card suggestion-card">
+            {aiResult.suggestions.map((s, index) => (
+              <article key={suggestionKey(s, index)} className="card suggestion-card">
                 <div className="suggestion-head">
                   <div
                     className="habit-icon"
@@ -737,17 +782,25 @@ export default function Home() {
                 </div>
 
                 <div style={{ display: "flex", gap: 10, marginTop: 16, flexWrap: "wrap" }}>
-                  <button type="button" className="btn btn-sm" onClick={() => acceptSuggestion(s)}>
-                    ＋ Add this habit
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={addedSuggestions.has(suggestionKey(s, index))}
+                    aria-pressed={addedSuggestions.has(suggestionKey(s, index))}
+                    onClick={() => acceptSuggestion(s, index)}
+                  >
+                    {addedSuggestions.has(suggestionKey(s, index)) ? "Added ✓" : "＋ Add this habit"}
                   </button>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
+                    disabled={addedSuggestions.has(suggestionKey(s, index))}
                     onClick={() =>
                       setForm({
                         title: "Customise habit",
                         submitLabel: "Add habit",
                         draft: suggestionToDraft(s),
+                        suggestionKey: suggestionKey(s, index),
                       })
                     }
                   >
@@ -840,7 +893,10 @@ export default function Home() {
             <div key={day.key} className={`week-col${day.key === today ? " today" : ""}`}>
               <span className="day-pct">{day.scheduled ? `${day.pct}%` : "—"}</span>
               <div className="week-bar-track">
-                <div className="week-bar" style={{ height: `${Math.max(day.pct, 3)}%` }} />
+                <div
+                  className="week-bar"
+                  style={{ height: `${day.done > 0 ? Math.max(day.pct, 3) : 0}%` }}
+                />
               </div>
               <span className="day-label">{day.label}</span>
             </div>
@@ -877,8 +933,18 @@ export default function Home() {
             ) : (
               <div
                 key={cell.key}
-                title={`${cell.key}${cell.scheduled ? ` · ${Math.round(cell.pct * 100)}% complete` : " · nothing scheduled"}`}
-                className={`heat-cell${cell.pct >= 1 ? " heat-3" : cell.pct >= 0.5 ? " heat-2" : cell.pct > 0 ? " heat-1" : ""}${cell.key === today ? " today" : ""}${cell.key > today ? " future" : ""}`}
+                role="img"
+                aria-label={
+                  cell.key > today
+                    ? `${cell.key} · upcoming${cell.scheduled ? ` · ${cell.scheduled} scheduled` : " · nothing scheduled"}`
+                    : `${cell.key}${cell.scheduled ? ` · ${Math.round(cell.pct * 100)}% complete` : " · nothing scheduled"}`
+                }
+                title={
+                  cell.key > today
+                    ? `${cell.key} · upcoming${cell.scheduled ? ` · ${cell.scheduled} scheduled` : " · nothing scheduled"}`
+                    : `${cell.key}${cell.scheduled ? ` · ${Math.round(cell.pct * 100)}% complete` : " · nothing scheduled"}`
+                }
+                className={`heat-cell${cell.key <= today && cell.pct >= 1 ? " heat-3" : cell.key <= today && cell.pct >= 0.5 ? " heat-2" : cell.key <= today && cell.pct > 0 ? " heat-1" : ""}${cell.key === today ? " today" : ""}${cell.key > today ? " future" : ""}`}
               >
                 {cell.day}
               </div>
