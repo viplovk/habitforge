@@ -13,7 +13,7 @@ import { CATEGORIES, HABIT_COLORS, HABIT_ICONS, type HabitSuggestion } from "@/l
  * Body (coach mode):  { mode: "coach", stats: CoachStats }
  *
  * Provider priority: Gemini (GEMINI_API_KEY, model from GEMINI_MODEL,
- * default "gemini-2.5-flash") → OpenAI (OPENAI_API_KEY, model from
+ * default "gemini-3.8-flash") → OpenAI (OPENAI_API_KEY, model from
  * OPENAI_MODEL, default "gpt-4o-mini") → built-in suggestion engine.
  * Keys are read server-side only and never reach the browser. On any
  * provider failure — or when no key is configured — the built-in engine
@@ -25,7 +25,7 @@ import { CATEGORIES, HABIT_COLORS, HABIT_ICONS, type HabitSuggestion } from "@/l
  */
 
 const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
-const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 
 /* ---------- best-effort rate limiting ----------
  * In-memory sliding window, ~10 requests/minute per IP. On serverless
@@ -123,7 +123,10 @@ async function callGemini(system: string, user: string): Promise<unknown> {
     }
   );
 
-  if (!res.ok) throw new Error(`Gemini API error: ${res.status}`);
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => "")).slice(0, 300);
+    throw new Error(`Gemini API error: ${res.status} (model ${model}) ${detail}`);
+  }
   const data = (await res.json()) as {
     candidates?: { content?: { parts?: { text?: string }[] } }[];
   };
@@ -296,8 +299,9 @@ export async function POST(request: Request) {
             insights,
           });
         }
-      } catch {
-        // Fall through to the local coach.
+      } catch (err) {
+        // Fall through to the local coach; log for Vercel function logs.
+        console.error("[habitforge] AI coach provider failed:", err);
       }
     }
     return NextResponse.json(localCoachInsights(stats));
@@ -330,8 +334,9 @@ export async function POST(request: Request) {
       if (suggestions.length) {
         return NextResponse.json({ source: "ai", suggestions });
       }
-    } catch {
-      // Fall through to the local engine.
+    } catch (err) {
+      // Fall through to the local engine; log for Vercel function logs.
+      console.error("[habitforge] AI habit provider failed:", err);
     }
   }
 

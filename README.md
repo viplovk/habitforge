@@ -51,7 +51,7 @@ HabitForge's AI features pick a provider automatically, in this order:
 
 | Mode | When | What happens |
 | --- | --- | --- |
-| **Real AI — Gemini** (recommended, free tier) | `GEMINI_API_KEY` is set | The server calls Google Gemini (model from `GEMINI_MODEL`, default `gemini-2.5-flash`). Get a free key from [Google AI Studio](https://aistudio.google.com/apikey). |
+| **Real AI — Gemini** (recommended, free tier) | `GEMINI_API_KEY` is set | The server calls Google Gemini (model from `GEMINI_MODEL`, default `gemini-3.8-flash`). Get a free key from [Google AI Studio](https://aistudio.google.com/apikey). |
 | **Real AI — OpenAI** (alternative) | `OPENAI_API_KEY` is set and no Gemini key | The server calls OpenAI Chat Completions (model from `OPENAI_MODEL`, default `gpt-4o-mini`). |
 | **Smart local engine** (default) | No API key configured | A built-in, keyword-aware suggestion engine designs your plan instantly — free, offline-friendly, no account. The UI labels results "Smart local engine". |
 
@@ -66,7 +66,7 @@ All are **optional**:
 ```bash
 # Recommended: free Gemini key from https://aistudio.google.com/apikey
 GEMINI_API_KEY=...           # enables real AI habit plans + coach insights
-GEMINI_MODEL=gemini-2.5-flash # optional model override
+GEMINI_MODEL=gemini-3.8-flash # optional model override
 
 # Alternative provider (used only when GEMINI_API_KEY is not set)
 OPENAI_API_KEY=sk-...
@@ -104,7 +104,7 @@ npm run lint    # lint
 2. Go to [vercel.com/new](https://vercel.com/new) and **import the repository**. Vercel auto-detects Next.js — no configuration needed.
 3. *(Optional, for real AI)* In **Project → Settings → Environment Variables**, add a free Gemini key:
    - `GEMINI_API_KEY` — from [Google AI Studio](https://aistudio.google.com/apikey) (free tier)
-   - `GEMINI_MODEL` — e.g. `gemini-2.5-flash` (optional)
+   - `GEMINI_MODEL` — e.g. `gemini-3.8-flash` (optional)
    - …or `OPENAI_API_KEY` / `OPENAI_MODEL` if you prefer OpenAI (Gemini takes priority when both are set)
 4. Click **Deploy**. Done — share your link with the world. 🎉
 
