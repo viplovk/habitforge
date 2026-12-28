@@ -4,6 +4,8 @@
 
 No account. No tracking. Your data never leaves your browser.
 
+**🚀 Live demo: [habitforge-two-beta.vercel.app](https://habitforge-two-beta.vercel.app)**
+
 > 📸 _Screenshots: add your own here after deploying — the Today view and AI Builder make great hero shots._
 
 ---
